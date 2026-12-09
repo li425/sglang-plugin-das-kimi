@@ -3245,3 +3245,22 @@ Fake prefill 精度辅助模块随插件安装，仍由 `HCU_KIMI31_QUALITY_FIXT
 验证范围限于 CPU 构建、导入、脚本和单元测试。精度辅助模块通过原有 CPU mock 合同验证。AG32 wheel 在 DTK 26.10 服务镜像中构建并完成扩展导入。按本轮范围未执行 GPU 算子、跨 rank 通信、Graph 或模型服务。
 
 LightOp 的完整 wheel 已构建。两份 Cookbook 脚本均通过 CPU 导入检查，使用 gfx938 设备属性替身，并将启动调用替换成模块路径和 native 符号校验。插件全量测试的失败项与合入前一致。
+
+## Kimi-K3.1 Pro Prefill：LightOp TopK 和 prefix mask（2026-12-04）
+
+32 卡，TP8/CP8/EP8/PP4，W4A8、KV FP8。每条请求输入 131,072 tokens、输出 1 token，目标缓存命中率 89.6%，关闭 profiler。每档请求数等于并发数，输入吞吐按完整输入长度计算，包含命中的前缀。
+
+在 Kimi-K3.1 Day0 插件路径上，使用 `SGLANG_DSA_FUSE_TOPK=1` 和 `--dsa-topk-backend sgl-kernel` 启用 LightOp fused TopK。服务日志中的 `Kimi31 DSA top-k=LightOp fused RAGGED` 可用于确认 ragged 路由。设置 `HCU_KIMI31_DEEPGEMM_PREFILL_MQA=1` 后，支持的 ragged MQA prefill 输入使用 DeepGEMM logits，随后 Triton 内核将每行起点之前的位置写为负无穷。该步骤省去了广播比较生成的二维布尔掩码。
+
+| 相邻配置对照（各两轮，按均值比较） | 并发 64 | 并发 128 |
+|---|---:|---:|
+| LightOp TopK 相对当轮原始基线 | +19.45% | +26.50% |
+| TopK + prefix mask 相对仅 TopK | +4.01% | +4.46% |
+
+两项都启用后的独立八档复测：
+
+| 并发 | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 输入吞吐（tokens/s） | 51,129.81 | 68,083.96 | 90,396.17 | 109,460.63 | 119,601.66 | 125,828.85 | 126,731.74 | 126,133.55 |
+
+上述数字来自 2026-12-04 的服务实验。固定输入探针输出的三个 token ID 为 `[220, 8372, 901]`，与两次固定参考一致；早期 Torch 探针未逐 token 对齐，模型级精度仍需更大样本验证。维护时可运行 `python tests/test_kimi31_day0_topk.py` 检查路由接口，运行 `python tests/runtime/kimi31_prefix_mask.py` 对照 Torch 原始掩码。后者也可在支持 Triton 解释器的环境中设置 `TRITON_INTERPRET=1` 做 CPU 对照。

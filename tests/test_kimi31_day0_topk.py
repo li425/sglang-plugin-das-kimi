@@ -22,6 +22,26 @@ class Day0TopkTests(unittest.TestCase):
         self.assertIs(out,fused.return_value)
         fused.assert_called_once_with(score=score,lengths=lengths,page_table_size_1=pages,cu_seqlens_q=cu,topk=2048,row_starts=None)
 
+    def test_ragged_prefill_passes_offsets_and_row_starts(self):
+        backend = SimpleNamespace(is_sgl_kernel=lambda: True)
+        detection = SimpleNamespace(is_hcu=lambda: True)
+        lightop = Mock()
+        scores, lengths, offsets, starts = (object() for _ in range(4))
+        original = Mock()
+        with patch.dict(os.environ, {"SGLANG_DSA_FUSE_TOPK": "1"}), patch.dict(
+            sys.modules, {"hcu_sglang.utils.detection": detection, "lightop": lightop}
+        ):
+            result = M.around_transform(
+                original, backend, scores, lengths, 2048, SimpleNamespace(name="RAGGED"),
+                SimpleNamespace(), topk_indices_offset=offsets, row_starts=starts,
+            )
+        lightop.fast_topk_transform_ragged_fused.assert_called_once_with(
+            score=scores, lengths=lengths, topk_indices_offset=offsets, topk=2048,
+            row_starts=starts,
+        )
+        self.assertIs(result, lightop.fast_topk_transform_ragged_fused.return_value)
+        original.assert_not_called()
+
     def test_disabled_retains_existing_wrapper_and_new_kwargs(self):
         original=Mock(return_value=object())
         with patch.dict(os.environ,{'SGLANG_DSA_FUSE_TOPK':'0'}),patch.dict(sys.modules,{'hcu_sglang.utils.detection':SimpleNamespace(is_hcu=lambda:True)}):
