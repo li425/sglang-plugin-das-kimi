@@ -103,6 +103,10 @@ def register() -> None:
     gdn_backend.register()
     from hcu_sglang.layers.attention.linear import kda_backend
     kda_backend.register_hooks()
+    if os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR"):
+        from hcu_sglang import kimi31_kda_snapshot
+
+        kimi31_kda_snapshot.register_hooks()
     l2norm.register()
     from hcu_sglang.layers.moe import routing
     routing.register_hooks()

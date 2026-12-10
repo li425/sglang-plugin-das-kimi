@@ -763,6 +763,30 @@
     }
   },
   "conditional_profiles": {
+    "kimi31-ep4-host": {
+      "source_sha": "ee6927dfffe24473bd9a328f2c75d5f40a9bc23d",
+      "official_sha": "6321f714ddd9c5da511b0cfefa0ebabc4277cf36",
+      "environment": {
+        "HCU_KIMI31_DAY0": "1",
+        "HCU_KIMI31_EP4_HOST_HOOKS": "1"
+      },
+      "additional_hook_targets": [
+        "sglang.srt.layers.attention.dsa.dsa_indexer.Indexer._fused_k_prepare_and_store",
+        "sglang.srt.layers.attention.dsa_backend.DeepseekSparseAttnBackend._forward_flashmla_kv",
+        "sglang.srt.layers.attention.dsa_backend._flashmla_kv_padded_heads",
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend._forward_target_verify",
+        "sglang.srt.layers.dp_attention._dp_gather_via_all_gather",
+        "sglang.srt.layers.layer_boundary.prepare._reduce_update_read_dp_gather",
+        "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch",
+        "sglang.srt.managers.scheduler_components.dp_attn.MLPSyncBatchInfo.all_gather",
+        "sglang.srt.managers.scheduler_components.dp_attn.prepare_mlp_sync_batch_raw",
+        "sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver._broadcast_reqs_across_ranks",
+        "sglang.srt.models.kimi_k3.KimiK3DecoderLayer.forward",
+        "sglang.srt.models.kimi_k3.KimiK3MoE.__init__",
+        "sglang.srt.models.kimi_k3.KimiK3MoE._forward_unfused"
+      ],
+      "validation": "CPU binding against pinned source. HCU Graph and service verification pending."
+    },
     "kimi31-hisparse-logical-draft": {
       "environment": {
         "HCU_KIMI31_DAY0": "1",

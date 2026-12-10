@@ -3264,3 +3264,20 @@ LightOp 的完整 wheel 已构建。两份 Cookbook 脚本均通过 CPU 导入�
 | 输入吞吐（tokens/s） | 51,129.81 | 68,083.96 | 90,396.17 | 109,460.63 | 119,601.66 | 125,828.85 | 126,731.74 | 126,133.55 |
 
 上述数字来自 2026-12-04 的服务实验。固定输入探针输出的三个 token ID 为 `[220, 8372, 901]`，与两次固定参考一致；早期 Torch 探针未逐 token 对齐，模型级精度仍需更大样本验证。维护时可运行 `python tests/test_kimi31_day0_topk.py` 检查路由接口，运行 `python tests/runtime/kimi31_prefix_mask.py` 对照 Torch 原始掩码。后者也可在支持 Triton 解释器的环境中设置 `TRITON_INTERPRET=1` 做 CPU 对照。
+
+## 2026-12-09 Kimi K3.1 EP4 × ETP8 Decode
+
+适用目标为 TP32、Attention DP4 × TP8、MoE EP4 × ETP8、DCP1、gfx938，完整 Decode Graph，DSpark 8 行 verify。历史实验的 SGLang 基线为 6321f714ddd9，插件基线为 8c6f5ccc58dc。H12 能力依赖 adapter 9fd7c71cb8b9，多 CTA Top2048 接口依赖 LightOp 30070f3420ff。
+
+- H12 FlashMLA 在插件 DSA backend 中按查询几何缓存独立调度元数据。Kimi Day0 的固定 SGLang 版本使用归档中的底层方法补丁。
+- Top2048 通过 LightOp 的公开参数开启多 CTA。Index-K 在无 RoPE 的目标 verify 形状中融合归一化、FP8 写入。KDA snapshot 在 8 行 verify 上通过现有 Hook 接入，沿用接受后的状态提交。
+- EP4 E225 对齐和 Remap896 使用受形状、布局及 ABI 限定的原生实现。缺少可选原生产物或遇到不支持的形状时走既有路径。
+- 通过 tools/build_kimi31_ep4_native.sh 编译三个原生产物，将目录配置为 HCU_KIMI31_EP4_NATIVE_DIR。Index-K、Top2048 与插件 DSA H12 分别通过 HCU_KIMI31_FUSED_INDEX_K_STORE、HCU_KIMI31_PARALLEL_VERIFY_TOPK、HCU_KIMI31_FLASHMLA_H12 启用。
+
+本次提交执行 Python 3.12 L0、TopK 新旧 LightOp 接口回退单测、静态差异检查和导览快照检查。全量 unittest 在修改前后存在相同的 81 个失败和 13 个错误，涵盖历史 AST 快照和缺少运行时依赖。原压测 pod 已回收，本次提交的组合未重新执行 GPU Graph、服务或性能验收。历史 128K/1K C4 13.96 ms 来自原 RSIPod 启动组合。
+
+## 2026-12-10 Kimi EP4 框架改动迁至插件
+
+以 SGLang 6321f714ddd9 为宿主基线，从 5a54c857 和 ee6927df 抽取 9 个模块中变更的 13 个方法。Day0 使用 HCU_KIMI31_EP4_HOST_HOOKS 启用。HookRegistry 在模型构造前安装方法并更新已有模块别名。方法沿用宿主命名空间和参数默认值，MoE 构造函数保留零参数 super()。KDA、Index-K 和专家 Remap 使用插件内包导入，原生库仍由 HCU_KIMI31_EP4_NATIVE_DIR 提供。配置关闭时走已有 Day0 注册路径。
+
+验证覆盖固定基线的目标解析、Hook 安装、缓存别名更新和构造函数绑定。32 卡 Graph、生成与 TPOT 保留为实机复测项。

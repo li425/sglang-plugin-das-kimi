@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.srt.layers.moe.token_dispatcher import standard as S
@@ -114,17 +116,49 @@ def _dispatch(
             )
         elif not self.use_aiter_moe_runner:
             if S.TopKOutputChecker.format_is_standard(topk_output):
-                topk_ids_local = _map_topk_ids_to_local_experts(
-                    topk_output.topk_ids, self.local_expert_mapping
-                )
-                # Drop dp-attention MAX_LEN pad rows from the dispatch:
-                # pad rows carry stale hidden through the router and
-                # their expert outputs are discarded downstream — pure
-                # wasted compute (and a masked-grouped-GEMM workspace
-                # blow-up when they collide on the same top-k). -1 is the
-                # drop sentinel both the triton and deep_gemm runners honor.
-                if S._MASK_DP_PAD_MOE and S.is_dp_max_padding():
-                    S.mask_dp_pad_moe_topk_ids(topk_ids_local)
+                topk_ids_local = None
+                if os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR"):
+                    parallel = S.get_parallel()
+                    if (
+                        self.moe_ep_size == 4
+                        and self.num_experts == 896
+                        and self.num_local_routed_experts == self.num_local_experts == 224
+                        and self.num_local_shared_experts == 0
+                        and parallel.tp_size == 32
+                        and parallel.attn_dp_size == 4
+                        and parallel.attn_tp_size == 8
+                        and parallel.moe_tp_size == 8
+                        and hidden_states.shape in ((32, 3584), (64, 3584))
+                        and hidden_states.dtype == torch.bfloat16
+                        and topk_output.topk_ids.shape == (hidden_states.shape[0], 16)
+                    ):
+                        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+                        if get_moe_a2a_backend().is_none():
+                            from hcu_sglang import kimi31_ep4_remap as provider
+
+                            counts, max_len = None, 0
+                            if S._MASK_DP_PAD_MOE and S.is_dp_max_padding():
+                                from sglang.srt.layers.dp_attention import _DpGatheredBufferWrapper
+
+                                counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
+                                max_len = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
+                            topk_ids_local = provider.run(
+                                topk_output.topk_ids, self.local_expert_mapping, counts, max_len,
+                                'hcu',
+                            )
+                if topk_ids_local is None:
+                    topk_ids_local = _map_topk_ids_to_local_experts(
+                        topk_output.topk_ids, self.local_expert_mapping
+                    )
+                    # Drop dp-attention MAX_LEN pad rows from the dispatch:
+                    # pad rows carry stale hidden through the router and
+                    # their expert outputs are discarded downstream — pure
+                    # wasted compute (and a masked-grouped-GEMM workspace
+                    # blow-up when they collide on the same top-k). -1 is the
+                    # drop sentinel both the triton and deep_gemm runners honor.
+                    if S._MASK_DP_PAD_MOE and S.is_dp_max_padding():
+                        S.mask_dp_pad_moe_topk_ids(topk_ids_local)
                 topk_output = topk_output._replace(topk_ids=topk_ids_local)
             elif S.TopKOutputChecker.format_is_triton_kernels(topk_output):
                 raise NotImplementedError()

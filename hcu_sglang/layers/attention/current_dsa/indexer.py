@@ -1108,6 +1108,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
         pool = get_token_to_kv_pool()
+        if getattr(self, "skip_rope", False):
+            import os
+
+            if os.environ.get("HCU_KIMI31_FUSED_INDEX_K_STORE") == "1":
+                from hcu_sglang.kimi31_index_k_store import try_store
+
+                if try_store(self, key_raw, out_cache_loc, forward_batch, layer_id, pool):
+                    return
         page_size = pool.index_page_size
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)

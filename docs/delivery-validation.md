@@ -422,3 +422,7 @@ python3 tools/build_guide.py --check → Guide is up to date
 **重叠文件复核**（远端新 main 与本地改动都触碰的 4 个文件，均未丢本地改动）：`docs/ci.md` 的「L0 迁移文件头」行在；`hcu_sglang/environ.py` 的 `SGLANG_REQUIRE_KV_CACHE_SCALES` 在；`hcu_sglang/layers/attention/flashattention_interface.py` 的 `q_4d` 构造在 varlen 分支之后；`architecture.html` 由生成器重建。远端新增的 `.github/workflows/quality-gate.yml` 亦在。
 
 **推送状态**：未执行。推送前须重新 `git fetch` 确认 `behind` 仍为 0（远端可能再次被 force push），之后 `git push origin main` 并用 `git ls-remote` 与 `rev-list` 核对远端新提交。
+
+## 2026-12-09 Kimi K3.1 EP4 Decode 迁入
+
+本次范围与验证记录见 [Kimi K3.1 EP4 Decode](hcu-sglang-development.md#2026-12-09-kimi-k31-ep4--etp8-decode)。

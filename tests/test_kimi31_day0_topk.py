@@ -42,6 +42,37 @@ class Day0TopkTests(unittest.TestCase):
         self.assertIs(result, lightop.fast_topk_transform_ragged_fused.return_value)
         original.assert_not_called()
 
+    def test_verify_opts_in_only_if_lightop_exposes_parallel_candidates(self):
+        backend = SimpleNamespace(is_sgl_kernel=lambda: True)
+        logits = SimpleNamespace(shape=(32, 133248))
+        cu = SimpleNamespace(numel=lambda: 33)
+        pages = SimpleNamespace(size=lambda dim: 32)
+        metadata = SimpleNamespace(page_table_1=pages)
+
+        def parallel_kernel(*, parallel_candidates=False, **kwargs):
+            return parallel_candidates
+
+        def legacy_kernel(**kwargs):
+            self.assertNotIn("parallel_candidates", kwargs)
+            return False
+
+        with patch.dict(os.environ, {
+            "SGLANG_DSA_FUSE_TOPK": "1", "HCU_KIMI31_PARALLEL_VERIFY_TOPK": "1",
+        }):
+            for kernel, expected in ((parallel_kernel, True), (legacy_kernel, False)):
+                with patch.dict(sys.modules, {
+                    "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
+                    "lightop": SimpleNamespace(
+                        fast_topk_transform_fused=kernel,
+                        fast_topk_transform_ragged_fused=Mock(),
+                    ),
+                }):
+                    out = M.around_transform(
+                        Mock(), backend, logits, object(), 2048, SimpleNamespace(name="PAGED"),
+                        metadata, cu_seqlens_q_topk=cu,
+                    )
+                    self.assertIs(out, expected)
+
     def test_disabled_retains_existing_wrapper_and_new_kwargs(self):
         original=Mock(return_value=object())
         with patch.dict(os.environ,{'SGLANG_DSA_FUSE_TOPK':'0'}),patch.dict(sys.modules,{'hcu_sglang.utils.detection':SimpleNamespace(is_hcu=lambda:True)}):

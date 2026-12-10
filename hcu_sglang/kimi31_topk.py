@@ -1,8 +1,18 @@
+from functools import lru_cache
+from inspect import signature
 import logging
 import os
 
 
 _logged = set()
+
+
+@lru_cache(maxsize=1)
+def _supports_parallel_candidates(kernel):
+    try:
+        return "parallel_candidates" in signature(kernel).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def around_transform(original, self, logits, lengths, topk,
@@ -34,9 +44,23 @@ def around_transform(original, self, logits, lengths, topk,
             raise ValueError("LightOp paged top-k requires page_table_1")
         if batch_idx_list is not None:
             pages = pages[batch_idx_list]
+        kwargs = {}
+        if (
+            os.environ.get("HCU_KIMI31_PARALLEL_VERIFY_TOPK") == "1"
+            and topk == 2048
+            and row_starts is None and batch_idx_list is None
+            and cu_seqlens_q_topk is not None
+            and logits.shape[0] in (8, 16, 24, 32)
+            and 126976 <= logits.shape[1] <= 262272
+            and pages.size(0) in (logits.shape[0], logits.shape[0] // 8)
+            and cu_seqlens_q_topk.numel() == pages.size(0) + 1
+        ):
+            if _supports_parallel_candidates(fast_topk_transform_fused):
+                kwargs["parallel_candidates"] = True
         return fast_topk_transform_fused(
             score=logits, lengths=lengths, page_table_size_1=pages,
             cu_seqlens_q=cu_seqlens_q_topk, topk=topk, row_starts=row_starts,
+            **kwargs,
         )
     if name == "RAGGED":
         if topk_indices_offset is None:

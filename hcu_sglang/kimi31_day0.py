@@ -97,6 +97,26 @@ def register_hooks():
     from hcu_sglang import kimi31_topk
     kimi31_topk.register_hooks()
 
+    from hcu_sglang import kimi31_ep4_host
+
+    if kimi31_ep4_host.enabled():
+        kimi31_ep4_host.register_hooks()
+    else:
+        if os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR"):
+            from hcu_sglang import kimi31_kda_snapshot
+
+            kimi31_kda_snapshot.register_hooks()
+
+        if os.environ.get("HCU_KIMI31_FUSED_INDEX_K_STORE") == "1":
+            from hcu_sglang import kimi31_index_k_store
+
+            kimi31_index_k_store.register_hooks()
+
+    if os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR"):
+        from hcu_sglang.layers.moe import standard_dispatcher
+
+        standard_dispatcher.register_hooks()
+
     from hcu_sglang import kimi31_fusions
     kimi31_fusions.register_hooks()
 

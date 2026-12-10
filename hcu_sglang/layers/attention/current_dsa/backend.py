@@ -3221,6 +3221,24 @@ class DeepseekSparseAttnBackend(
         q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
         num_q_heads = q_all.shape[2]
         target_q_heads = self._flashmla_kv_target_q_heads_for_runtime(num_q_heads)
+        use_native_h12 = False
+        if (
+            _is_hcu
+            and num_q_heads == 12
+            and os.environ.get("HCU_KIMI31_FLASHMLA_H12") == "1"
+            and forward_batch.forward_mode.is_target_verify()
+            and self.flashmla_kv_format == "V32"
+        ):
+            from hcu_adapter.kernels.mla_v32_dtk import supports_h12
+
+            use_native_h12 = supports_h12(
+                q_all.device,
+                num_heads=num_q_heads,
+                dcp_size=self.dcp_size,
+                fp8=self.dsa_kv_cache_store_fp8,
+            )
+        if use_native_h12:
+            target_q_heads = num_q_heads
         if (
             self._hcu_flashmla_decode_h16_enabled
             and not self._hcu_flashmla_decode_h16_runtime_logged
@@ -3270,6 +3288,21 @@ class DeepseekSparseAttnBackend(
                     seq_len_q=1,
                     num_heads_q=target_q_heads,
                 )
+
+        if use_native_h12 and q_input.shape[0]:
+            scheduler = flashmla_metadata.flashmla_metadata
+            schedules = getattr(scheduler, "_hcu_native_h12_schedules", None)
+            if schedules is None:
+                schedules = {}
+                scheduler._hcu_native_h12_schedules = schedules
+            geometry = (tuple(q_input.shape), tuple(kv_cache.shape), indices.shape[-1], v_head_dim)
+            if geometry not in schedules:
+                schedules[geometry] = self._compute_flashmla_metadata(
+                    cache_seqlens=cache_seqlens,
+                    seq_len_q=1,
+                    num_heads_q=12,
+                )
+            flashmla_metadata = schedules[geometry]
 
         if needs_repad and num_valid == 0:
             o = q_input.new_zeros((0, 1, target_q_heads, v_head_dim))

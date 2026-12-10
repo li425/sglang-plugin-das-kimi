@@ -1919,9 +1919,6 @@ class SlimQuantW4A8Int8AiterMoEMethod:
         ep_size = get_parallel().moe_ep_size
         ids_are_local = not get_moe_runner_backend().is_aiter()
         if ep_size > 1 and ids_are_local:
-            drop_id = e
-            invalid = (topk_ids < 0) | (topk_ids >= e)
-            topk_ids = topk_ids.masked_fill(invalid, drop_id)
             expert_map = self._drop_sentinel_expert_map(e, topk_ids.device)
             global_num_experts = e + 1
         elif ep_size > 1:
@@ -1975,6 +1972,32 @@ class SlimQuantW4A8Int8AiterMoEMethod:
                 _moe_c_align_patched,
             )
             self._logged_aiter_sol = True
+
+        if (ep_size == 4 and ids_are_local and get_parallel().tp_size == 32
+                and get_parallel().attn_dp_size == 4 and get_parallel().moe_tp_size == 8
+                and get_moe_a2a_backend().is_none() and topk_ids.shape == (32, 16)
+                and os.environ.get("HCU_KIMI31_LIGHTOP_MOE_ALIGN") == "1"
+                and os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR")):
+            from sglang.srt.runtime_context import get_exec
+            if not get_exec().deterministic.enable_deterministic_inference:
+                from hcu_sglang import kimi31_ep4_align as provider
+
+                candidate = provider.run(
+                    x, layer.w13_weight, layer.w2_weight, topk_ids, topk_weights,
+                    layer.w13_weight_scale, layer.w2_weight_scale, expert_map,
+                    moe_config=moe_config, activation=self.moe_runner_config.activation,
+                    gemm1_alpha=(self.moe_runner_config.gemm1_alpha
+                                 if self.moe_runner_config.activation == "situ" else None),
+                    gemm1_limit=(self.moe_runner_config.gemm1_clamp_limit
+                                 if self.moe_runner_config.activation == "situ" else None),
+                    routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
+                )
+                if candidate is not None:
+                    return StandardCombineInput(hidden_states=candidate)
+
+        if ep_size > 1 and ids_are_local:
+            invalid = (topk_ids < 0) | (topk_ids >= e)
+            topk_ids = topk_ids.masked_fill(invalid, e)
 
         output = aiter_moe(
             x,
