@@ -78,6 +78,16 @@ def register_hooks():
     from hcu_sglang import kimi31_flashkda
     kimi31_flashkda.register_hooks()
 
+    if os.environ.get("HCU_KIMI31_EXPERT_CPU_OFFLOAD") == "1":
+        from hcu_sglang import kimi31_expert_offload
+
+        kimi31_expert_offload.register_hooks()
+
+    if os.environ.get("HCU_KIMI31_EXPERT_PREFETCH") == "1":
+        from hcu_sglang import kimi31_expert_prefetch
+
+        kimi31_expert_prefetch.register_hooks()
+
     import os
     if os.environ.get("HCU_KIMI31_DEEPEP") == "1":
         from hcu_sglang.kimi31_ep_moe import register_hooks as register_ep
