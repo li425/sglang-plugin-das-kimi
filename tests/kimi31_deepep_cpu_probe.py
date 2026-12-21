@@ -39,11 +39,71 @@ common=package('sglang.srt.utils');common.get_bool_env_var=lambda *args,**kwargs
 CT=load('hcu_sglang.layers.moe.ct_w4a8',REPO/'hcu_sglang/layers/moe/ct_w4a8.py')
 COMPAT=load('hcu_sglang.kimi31_graph_compat',REPO/'hcu_sglang/kimi31_graph_compat.py')
 
+class PrefillSiTUTests(unittest.TestCase):
+    def setUp(self):
+        self.layer = types.SimpleNamespace(
+            w13_weight_scale=torch.empty(112, 6144, device="meta"),
+            w2_weight_scale=torch.empty(112, 3584, device="meta"),
+            moe_runner_config=types.SimpleNamespace(gemm1_alpha=1.5, gemm1_clamp_limit=7),
+        )
+        self.gate = torch.empty((512, 6144), dtype=torch.bfloat16)
+        self.ids = torch.full((512,), -1, dtype=torch.int32)
+        self.ids[:150] = 0
+        self.ids[256:265] = 1
+        self.config = {"MODE": 1006}
+        self.ops = types.SimpleNamespace(
+            fuse_situ_mul_quant_contiguous=unittest.mock.Mock(return_value="fallback"),
+            fuse_situ_mul_quant_ep=unittest.mock.Mock(),
+        )
+        modules = {
+            "lightop": self.ops,
+            "deepgemm.configs.contiguous": types.SimpleNamespace(DEFAULT_W4A8_CONTIG_CONFIG=self.config),
+        }
+        for context in (patch.dict(sys.modules, modules), patch.object(CT, "_mask_prefill_situ", True)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_valid_rows_and_flattened_outputs(self):
+        q = torch.zeros((4, 128, 3072), dtype=torch.int8)
+        s = torch.ones((4, 128, 1))
+        self.ops.fuse_situ_mul_quant_ep.return_value = q, s
+        aq, scale = CT._prefill_situ(self.layer, self.gate, self.ids, True)
+        args, kwargs = self.ops.fuse_situ_mul_quant_ep.call_args
+        self.assertEqual(args[0].shape, (4, 128, 6144))
+        self.assertEqual(args[1].dtype, torch.int32)
+        self.assertEqual(args[1].tolist(), [128, 22, 9, 0])
+        self.assertEqual(args[2:], (1.5, 7))
+        self.assertEqual(kwargs, {"expect_m": 128})
+        self.assertEqual(aq.shape, (512, 3072))
+        self.assertEqual(scale.shape, (512, 1))
+        self.assertEqual(aq.data_ptr(), q.data_ptr())
+        self.assertEqual(scale.data_ptr(), s.data_ptr())
+        self.ops.fuse_situ_mul_quant_contiguous.assert_not_called()
+
+    def test_fallback(self):
+        def check(scatter=True, ids=None):
+            result = CT._prefill_situ(self.layer, self.gate, self.ids if ids is None else ids, scatter)
+            self.assertEqual(result, "fallback")
+            self.ops.fuse_situ_mul_quant_ep.assert_not_called()
+        with patch.object(CT, "_mask_prefill_situ", False):
+            check()
+        check(False)
+        check(ids=self.ids.long())
+        check(ids=self.ids[:-1])
+        with patch.dict(self.config, MODE=0):
+            check()
+        with patch.object(self.layer, "w2_weight_scale", torch.empty(1, 3584)):
+            check()
+        del self.ops.fuse_situ_mul_quant_ep
+        self.assertEqual(CT._prefill_situ(self.layer, self.gate, self.ids, True), "fallback")
+
+
 class DeepEPMaskedTests(unittest.TestCase):
     def test_masked_wrappers_write_output_without_returning_tile_metadata(self):
         output = torch.empty((2, 3))
     
-        def gemm(a, b, d, mask, hint):
+        def gemm(a, b, d, mask, hint, config=None):
+            self.assertIsNone(config)
             d.fill_(7)
             return (64, 64)
         vendor = types.SimpleNamespace(m_grouped_w4a8_gemm_nt_masked=gemm, m_grouped_w4a8_gemm_nt_masked_hipc=gemm)
@@ -60,7 +120,8 @@ class DeepEPMaskedTests(unittest.TestCase):
                                          mutates_args=mutates_args)
             op.register_fake(fake_impl)
             registered.append(op)
-        def gemm(a, b, d, mask, hint):
+        def gemm(a, b, d, mask, hint, config=None):
+            self.assertIsNone(config)
             d.fill_(7)
             return (64, 64)
         vendor = types.SimpleNamespace(m_grouped_w4a8_gemm_nt_masked=gemm,

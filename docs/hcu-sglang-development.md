@@ -3281,3 +3281,11 @@ LightOp 的完整 wheel 已构建。两份 Cookbook 脚本均通过 CPU 导入�
 以 SGLang 6321f714ddd9 为宿主基线，从 5a54c857 和 ee6927df 抽取 9 个模块中变更的 13 个方法。Day0 使用 HCU_KIMI31_EP4_HOST_HOOKS 启用。HookRegistry 在模型构造前安装方法并更新已有模块别名。方法沿用宿主命名空间和参数默认值，MoE 构造函数保留零参数 super()。KDA、Index-K 和专家 Remap 使用插件内包导入，原生库仍由 HCU_KIMI31_EP4_NATIVE_DIR 提供。配置关闭时走已有 Day0 注册路径。
 
 验证覆盖固定基线的目标解析、Hook 安装、缓存别名更新和构造函数绑定。32 卡 Graph、生成与 TPOT 保留为实机复测项。
+
+## 2026-12-21 Kimi K3.1 Prefill SiTU 跳过补齐行
+
+在所有节点启动前设置 `HCU_KIMI31_PREFILL_MASK_SITU=1`。默认关闭，设为 `0` 并重启可恢复连续量化。首个命中批次在各进程记录 `Kimi31 prefill masked SiTU hit`。
+
+插件仅在 DeepEP normal 的 W4A8 HIPC 连续路径启用此优化。要求 LightOp EP scatter 将有效行按专家紧密排列并以负索引标记尾部补齐，112 个本地专家、6144 列 BF16 gate/up、3584 列输出、DeepGEMM MODE 1006。保持每个专家 256 行对齐，按 128 行统计有效数并传给已有的 `lightop.fuse_situ_mul_quant_ep`。条件不满足或可选接口缺失时继续用 `fuse_situ_mul_quant_contiguous`。不改变 SiLU、低延迟分发、通信、TopK 或注意力掩码。
+
+执行 `python tests/kimi31_deepep_cpu_probe.py PrefillSiTUTests DeepEPMaskedTests` 检查分块计数、输出视图、参数传递和回退。CPU 测试使用模拟算子。开发版已在 16 卡 TP8/CP8/EP8/PP2 验证路径命中，当前分支移植版仍需在目标设备复核有效行数值和端到端吞吐。

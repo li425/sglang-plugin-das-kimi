@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn.functional as F
 from sglang.srt.runtime_context import get_parallel
@@ -22,6 +24,46 @@ from sglang.srt.utils import get_bool_env_var
 _use_w4a8_contiguous_hipc = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
 _use_w4a8_masked_hipc = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
 _tune_kimi31_ep32_gate_up = get_bool_env_var("HCU_KIMI31_EP32_W4A8_GATE_UP_PM6")
+_mask_prefill_situ = get_bool_env_var("HCU_KIMI31_PREFILL_MASK_SITU", "false")
+_logged_prefill_situ = False
+
+
+def _prefill_situ(layer, gate_up, m_indices, lightop_scatter):
+    from lightop import fuse_situ_mul_quant_contiguous
+
+    args = (layer.moe_runner_config.gemm1_alpha, layer.moe_runner_config.gemm1_clamp_limit)
+    rows = gate_up.shape[0]
+    if (
+        _mask_prefill_situ
+        and lightop_scatter
+        and rows > 0
+        and rows % 128 == 0
+        and gate_up.shape == (rows, 6144)
+        and gate_up.dtype == torch.bfloat16
+        and gate_up.is_contiguous()
+        and m_indices.shape == (rows,)
+        and m_indices.dtype == torch.int32
+        and m_indices.is_contiguous()
+        and m_indices.device == gate_up.device
+        and layer.w13_weight_scale.shape[:2] == (112, 6144)
+        and layer.w2_weight_scale.shape[:2] == (112, 3584)
+    ):
+        try:
+            from deepgemm.configs.contiguous import DEFAULT_W4A8_CONTIG_CONFIG
+            from lightop import fuse_situ_mul_quant_ep
+        except ImportError:
+            return fuse_situ_mul_quant_contiguous(gate_up, *args)
+        if DEFAULT_W4A8_CONTIG_CONFIG.get("MODE") == 1006 and callable(fuse_situ_mul_quant_ep):
+            valid = (m_indices.view(-1, 128) >= 0).sum(1, dtype=torch.int32)
+            quant, scale = fuse_situ_mul_quant_ep(
+                gate_up.view(-1, 128, 6144), valid, *args, expect_m=128
+            )
+            global _logged_prefill_situ
+            if not _logged_prefill_situ:
+                logging.getLogger(__name__).info("Kimi31 prefill masked SiTU hit M=%d", rows)
+                _logged_prefill_situ = True
+            return quant.view(rows, 3072), scale.view(rows, 1)
+    return fuse_situ_mul_quant_contiguous(gate_up, *args)
 
 
 def forward_contiguous(self, dispatch_output):
@@ -58,6 +100,13 @@ def forward_contiguous(self, dispatch_output):
     a1 = torch.empty((all_tokens, x.shape[1]), dtype=torch.int8, device=x.device)
     a1_scale = torch.empty((all_tokens, 1), dtype=torch.float32, device=x.device)
     counts_gpu = torch.tensor(counts, dtype=torch.int32, device=x.device)
+    use_mask = False
+    if _mask_prefill_situ and self.moe_runner_config.activation == "situ":
+        from hcu_sglang.layers.moe.deepep_fp8 import _can_use_lightop_ep_scatter
+
+        use_mask = _can_use_lightop_ep_scatter(
+            x, x_scale, ids, a1, a1_scale, counts_are_aligned=True
+        )
     m_indices, output_index = _ep_scatter_with_optional_lightop(
         x,
         x_scale,
@@ -82,13 +131,7 @@ def forward_contiguous(self, dispatch_output):
     )
     del a1, a1_scale
     if self.moe_runner_config.activation == "situ":
-        from lightop import fuse_situ_mul_quant_contiguous
-
-        a2, a2_scale = fuse_situ_mul_quant_contiguous(
-            gate_up,
-            self.moe_runner_config.gemm1_alpha,
-            self.moe_runner_config.gemm1_clamp_limit,
-        )
+        a2, a2_scale = _prefill_situ(self, gate_up, m_indices, use_mask)
     elif self.moe_runner_config.swiglu_limit is None:
         a2, a2_scale = fuse_silu_mul_quant(gate_up)
     else:
