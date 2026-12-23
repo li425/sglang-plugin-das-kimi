@@ -115,12 +115,29 @@ def _jit_compile(so_name: str, src_path: Path, include_dirs: tuple[Path, ...]) -
         return None
 
 
+def _resolve_lightop_library(so_name: str) -> Path | None:
+    try:
+        from lightop.moe.kimi31_mori_kernels import get_kimi31_mori_kernel_dir
+    except Exception:
+        return None
+    kernel_dir = get_kimi31_mori_kernel_dir()
+    if kernel_dir is None:
+        return None
+    candidate = kernel_dir / so_name
+    if candidate.is_file():
+        return candidate
+    return None
+
+
 def _resolve_from(
     so_name: str,
     src_dir: Path,
     src_name: str | None = None,
     include_dirs: tuple[Path, ...] = (),
 ) -> Path | None:
+    lightop_so = _resolve_lightop_library(so_name)
+    if lightop_so is not None:
+        return lightop_so
     for env_name in ("HCU_KIMI31_MORI_NATIVE_DIR", "HCU_KIMI31_EP4_NATIVE_DIR"):
         directory = os.environ.get(env_name)
         if directory:
