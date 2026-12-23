@@ -106,7 +106,10 @@ class DeepEPMaskedTests(unittest.TestCase):
             self.assertIsNone(config)
             d.fill_(7)
             return (64, 64)
-        vendor = types.SimpleNamespace(m_grouped_w4a8_gemm_nt_masked=gemm, m_grouped_w4a8_gemm_nt_masked_hipc=gemm)
+        def hipc_gemm(a, b, d, mask, hint, config):
+            self.assertIsNone(config)
+            return gemm(a, b, d, mask, hint)
+        vendor = types.SimpleNamespace(m_grouped_w4a8_gemm_nt_masked=gemm, m_grouped_w4a8_gemm_nt_masked_hipc=hipc_gemm)
         with patch.dict(sys.modules, {'deepgemm': vendor}):
             for fn in [CT._masked, CT._masked_hipc]:
                 actual = fn(output, output, output, output, output, torch.zeros(2, dtype=torch.int32), 1)
@@ -124,8 +127,11 @@ class DeepEPMaskedTests(unittest.TestCase):
             self.assertIsNone(config)
             d.fill_(7)
             return (64, 64)
+        def hipc_gemm(a, b, d, mask, hint, config):
+            self.assertIsNone(config)
+            return gemm(a, b, d, mask, hint)
         vendor = types.SimpleNamespace(m_grouped_w4a8_gemm_nt_masked=gemm,
-                                       m_grouped_w4a8_gemm_nt_masked_hipc=gemm)
+                                       m_grouped_w4a8_gemm_nt_masked_hipc=hipc_gemm)
         with patch.object(common, 'direct_register_custom_op', register, create=True):
             CT.register_ops()
         self.assertEqual(len(registered), 2)

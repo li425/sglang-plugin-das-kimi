@@ -426,3 +426,15 @@ python3 tools/build_guide.py --check → Guide is up to date
 ## 2026-12-09 Kimi K3.1 EP4 Decode 迁入
 
 本次范围与验证记录见 [Kimi K3.1 EP4 Decode](hcu-sglang-development.md#2026-12-09-kimi-k31-ep4--etp8-decode)。
+
+### Kimi K3.1 六行验证范围
+
+固定 TP32、DP4、EP4、ETP8 与 DSpark block size 5，验证时区分 local B1/B2 与全局 M24/M48。单卡检查覆盖 KDA 逐步快照、专家映射和对齐、带步长及同分的 Top2048。上线前需检查多机 Decode Graph 的捕获批次、各入口命中以及短长输入的回放一致性。见 [开发记录](hcu-sglang-development.md#kimi-k31-dspark-六行验证)。
+
+### T6 小批次通信验收
+
+检查同一 AITER Fabric ABI、相同的插件与扩展清单、32 个 rank 的 6 行及 12 行分发命中、M24/M48 部分和归约与每个 DP 的驻留请求数。与原始 TP32 AllReduce 切片逐位对照并对每个分片使用独立数据。常规四档压测不启用 profiler。单请求的投中均值偏离设定达到 0.05 时另存记录。见 [小批次解码实测](hcu-sglang-development.md#kimi-k31-t6-小批次解码实测)。
+
+### 六行验证融合与列分片验收
+
+按相同的拓扑和检查点，在所有 rank 核对 KDA Q8、成对 MQA、索引准备、通信、专家投影和五层草稿 K/V 日志。只在 24 行使用联合的分片收集与共享下投影。在 48 行验证全宽回退。复查目标 Graph 的 1、2、4、8 桶，并逐请求检查提议数和实际接受长度。用真实预填充单独复核正确率。终端冒烟、CPU 单测和分布式验收分别记录，见 [2026-12-14 的验证范围](hcu-sglang-development.md#2026-12-14-kimi-k31-六行验证融合与列分片)。

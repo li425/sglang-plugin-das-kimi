@@ -32,10 +32,29 @@ def around_verify_paged_topk(original, self, forward_batch, layer_id, q_fp8, wei
         and q_fp8.is_cuda
         and _verify_lightop_device(q_fp8.device)
     )
+    enable_pair = (
+        selected and getattr(getattr(forward_batch, "spec_info", None), "draft_token_num", None) == 6
+        and getattr(forward_batch, "ragged_verify_layout", None) is None
+        and getattr(forward_batch, "attn_cp_metadata", None) is None
+        and self.index_topk == 2048
+        and getattr(self, "skip_rope", False)
+        and q_fp8.shape[0] in (
+            (6, 12, 18, 24, 30, 36, 42, 48)
+            if os.environ.get("HCU_KIMI31_EP4_HOST_HOOKS") == "1"
+            else (12, 18, 24, 30, 36, 42, 48)
+        )
+        and metadata.get_seqlens_int32().numel() * 6 == q_fp8.shape[0]
+    )
+    if enable_pair:
+        from sglang.srt.runtime_context import get_parallel
+        enable_pair = get_parallel().attn_dcp_size == 1
+    from hcu_sglang.kimi31_dsa_pair import scope
     token = _verify_paged_topk.set(selected)
+    pair_token = scope.set(enable_pair)
     try:
         return original(self, forward_batch, layer_id, q_fp8, weights, metadata)
     finally:
+        scope.reset(pair_token)
         _verify_paged_topk.reset(token)
 
 
@@ -103,12 +122,30 @@ def _pack_ragged_k(k, scales):
     return packed.view(pages, 64, 1, 132)
 
 
+def _score_paged(q, cache, weights, lens, table, width, *, clean_logits, is_prefill=False):
+    import deepgemm
+    legacy = getattr(deepgemm, "paged_mqa_logits", None)
+    if callable(legacy):
+        extra = {"is_prefill": True} if is_prefill else {}
+        return legacy(q, cache, weights, lens, table, width, clean_logits=clean_logits, **extra)
+    # DTK 26.10: function moved, lengths are [batch, next_n].
+    lengths = lens.reshape(q.shape[0], q.shape[1])
+    scores = deepgemm.fp8_fp4_paged_mqa_logits(
+        (q, None), cache, weights, lengths, table.contiguous(), None, width,
+        is_prefill=is_prefill,
+    )
+    if clean_logits:
+        pos = torch.arange(width, device=q.device, dtype=torch.int32)
+        scores.masked_fill_(pos[None, :] >= lengths.reshape(-1, 1), -torch.inf)
+    return scores
+
+
 def _ragged_mqa_logits(q, kv, weights, ks, ke):
     rows, heads, dim = q.shape
     width = kv[0].shape[0]
     if rows == 0 or width == 0:
         return torch.empty((rows, width), device=q.device, dtype=torch.float32)
-    from deepgemm import paged_mqa_logits
+    paged_mqa_logits = _score_paged
 
     packed = _pack_ragged_k(*kv)
     table = torch.arange(packed.shape[0], device=q.device, dtype=torch.int32)
@@ -143,7 +180,7 @@ def around_paged_mqa(original, self, q, cache, weights, context_lens,
             or q.shape[-1] != 128 or q.shape[-2] not in (8, 16, 32, 64)):
         return original(self, q, cache, weights, context_lens, block_table,
                         schedule_metadata, max_len, clean_logits=clean_logits)
-    from deepgemm import paged_mqa_logits
+    paged_mqa_logits = _score_paged
 
     batch, rows, heads, dim = q.shape
     if batch == 0:
@@ -155,6 +192,25 @@ def around_paged_mqa(original, self, q, cache, weights, context_lens,
                 + torch.arange(rows, device=q.device, dtype=context_lens.dtype)).reshape(-1)
     else:
         raise ValueError('MQA context lengths do not match query rows')
+    from hcu_sglang.kimi31_dsa_pair import scope, native
+    if rows == 6 and block_table.shape[0] == batch and scope.get():
+        block_table = block_table.repeat_interleave(6, dim=0)
+        q = q.reshape(batch * rows, 1, heads, dim)
+        batch, rows = batch * rows, 1
+    if (
+        scope.get() and batch in (6, 12, 18, 24, 30, 36, 42, 48) and rows == 1 and heads == 32
+        and q.is_contiguous() and q.data_ptr() % 16 == 0
+        and cache.is_contiguous() and cache.shape[2] == 1 and cache.data_ptr() % 16 == 0
+        and weights.numel() == batch * 32 and weights.dtype == torch.float32
+        and 0 < max_len <= 139264 and max_len % 64 == 0
+        and block_table.ndim == 2 and block_table.shape[0] == batch
+        and block_table.size(1) * 64 >= max_len and block_table.stride(1) == 1
+        and block_table.dtype == torch.int32 and lens.dtype == torch.int32
+        and cache.device == weights.device == block_table.device == lens.device == q.device
+        and native(batch) is not None
+    ):
+        from hcu_sglang.kimi31_dsa_pair import run
+        return run(q, cache, weights.contiguous(), lens.contiguous(), block_table, max_len)
     if rows > 1:
         block_table = block_table.repeat_interleave(rows, dim=0)
     global _logged

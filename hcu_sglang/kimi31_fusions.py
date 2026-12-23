@@ -40,6 +40,17 @@ def around_apply(original, self, layer, x, *args, **kwargs):
     if pending is not None and pending[0] is layer and pending[1] is x:
         _pending.set(None)
         kwargs["input_quant_args"] = pending[2]
+        if (getattr(x, "ndim", None) == 2 and x.shape[1] == 192 and getattr(self, "w8a8_strategy", None) == 3
+                and layer.weight.shape == (7168, 192)
+                and (not args or args == (None,)) and kwargs.get("bias") is None
+                and not kwargs.get("silu_quant_args")):
+            import torch
+            from hcu_sglang.kimi31_dense_kernels import shared_down
+            if x.dtype == torch.bfloat16 and not torch.are_deterministic_algorithms_enabled():
+                result = shared_down(pending[2][0], layer.weight, pending[2][1], layer.weight_scale)
+                if result is not None:
+                    status("shared_down", f"hit M={x.shape[0]} N=7168 K=192")
+                    return result
     return original(self, layer, x, *args, **kwargs)
 
 
@@ -80,7 +91,144 @@ def around_mlp(original, self, hidden_states, *args, **kwargs):
         _pending.reset(token)
 
 
+def _pair_rows(rows):
+    return ((24 <= rows <= 768 and rows % 24 == 0)
+            or (32 <= rows <= 1024 and rows % 32 == 0))
+
+
 def around_moe(original, self, *args, **kwargs):
+    local_slice = kwargs.get("dp_local_slice")
+    if (local_slice is not None and args and args[0].ndim == 2 and args[0].shape[1] == 7168
+            and _pair_rows(args[0].shape[0])):
+        import torch
+        import importlib.util
+        from importlib.machinery import EXTENSION_SUFFIXES
+        from pathlib import Path
+        from sglang.srt.runtime_context import get_parallel
+        x = args[0]
+        p = get_parallel()
+        comm = getattr(p.tp_group, "ca_comm", None)
+        directory = os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR")
+        if (directory and x.is_cuda and torch.version.hip is not None and x.dtype == torch.bfloat16
+                and x.is_contiguous() and p.tp_size == 32 and p.attn_dp_size == 4
+                and p.moe_ep_size == 4 and p.moe_tp_size == 8 and p.attn_tp_size == 8
+                and not self._ep_a2a and not self._sbo_shared_overlap and self.use_latent_moe
+                and self.shared_experts is not None and not self._shared_experts_tp_comm
+                and not self._shared_experts_tp1 and not self.shared_experts.down_proj.reduce_results
+                and not self._ep_front_eligible and kwargs.get("prefix_sum") is None
+                and not self._use_mega_moe and not self._eligible_for_fused_front
+                and not torch.are_deterministic_algorithms_enabled()
+                and not getattr(comm, "disabled", True) and comm.transport == "fabric"
+                and comm.world_size == 32 and comm.rank == p.tp_rank
+                and local_slice == (comm.rank // 8 * (x.shape[0] // 4), x.shape[0] // 4)
+                and comm._pool["input"].max_size >= x.shape[0] * 21504
+                and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0] == "gfx938"):
+            if not hasattr(comm, "_kimi31_pair32") and not torch.cuda.is_current_stream_capturing():
+                path = Path(directory) / ("kimi_pair32" + EXTENSION_SUFFIXES[0])
+                if path.is_file():
+                    spec = importlib.util.spec_from_file_location("kimi_pair32", path)
+                    native = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(native)
+                    native.inspect_handle(comm._ptr, comm._pool["input"].data_ptr, comm.rank)
+                    comm._kimi31_pair32 = native
+            if (hasattr(comm, "_kimi31_pair32") and not hasattr(comm, "_kimi31_pair32_staged")
+                    and not torch.cuda.is_current_stream_capturing()):
+                path = Path(directory) / ("kimi_pair32_staged" + EXTENSION_SUFFIXES[0])
+                if path.is_file():
+                    spec = importlib.util.spec_from_file_location("kimi_pair32_staged", path)
+                    native = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(native)
+                    native.inspect_handle(comm._ptr, comm._pool["input"].data_ptr, comm.rank)
+                    comm._kimi31_pair32_staged = native
+            if (hasattr(comm, "_kimi31_pair32")
+                    and (x.shape[0] in (24, 48)
+                         or (getattr(comm._kimi31_pair32, "max_rows", 0) >= x.shape[0]
+                             and getattr(getattr(comm, "_kimi31_pair32_staged", None),
+                                         "max_rows", 0) >= x.shape[0]))):
+                token = _pending.set(None)
+                try:
+                    rows = x.shape[0]
+                    prepared = None
+                    if (rows == 24 and enabled("SGLANG_K3_FUSED_SITU_INT8")
+                            and (Path(directory) / ("kimi31_front_ag_mlp" + EXTENSION_SUFFIXES[0])).is_file()
+                            and (Path(directory) / "libfinish_shard.so").is_file()):
+                        from hcu_sglang.kimi31_sharded_front import sharded_front
+                        prepared = sharded_front(self, x, comm, directory)
+                        status("mono_shard_shared", f"rank={comm.rank} rows={rows}")
+                    elif x.shape[0] in (24, 48) and enabled("SGLANG_K3_FUSED_SITU_INT8"):
+                        from hcu_sglang.kimi31_mono_front import routed_front
+                        prepared = routed_front(self, x)
+                    if prepared is None:
+                        logits = self.gate(x)
+                        topk = self.topk(x, logits)
+                        shared = self.shared_experts(x)
+                        routed, _ = self.routed_expert_down_proj(x)
+                    else:
+                        shared, routed, topk = prepared
+                        if rows == 48:
+                            status("mono_front_v3", f"hit rows={rows} capture={torch.cuda.is_current_stream_capturing()}")
+                    from hcu_sglang import kimi31_ep4_remap
+
+                    front = kimi31_ep4_remap.front_context()
+                    if front is not None:
+                        front_token = front.set([routed, None])
+                    try:
+                        from hcu_sglang import kimi31_ep4_align
+
+                        stage_context = kimi31_ep4_align.pair_context()
+                        stage = None
+                        if (stage_context is not None and hasattr(comm, "_kimi31_pair32_staged")
+                                and not getattr(self.experts, "reduce_results", True)):
+                            stage = [routed, shared, comm._pool["input"],
+                                     torch.cuda.current_stream(x.device).cuda_stream, None]
+                            stage_token = stage_context.set(stage)
+                            try:
+                                expert = self.experts(routed, topk)
+                            finally:
+                                stage_context.reset(stage_token)
+                        else:
+                            expert = self.experts(routed, topk)
+                    finally:
+                        if front is not None:
+                            front.reset(front_token)
+                    if (expert.shape != (rows, 3584) or shared.shape != (rows, 7168)
+                            or not expert.is_contiguous() or not shared.is_contiguous()
+                            or expert.dtype != x.dtype or shared.dtype != x.dtype
+                            or expert.device != x.device or shared.device != x.device):
+                        raise RuntimeError("Invalid Kimi31 TP32 pair data contract")
+                    a = x.new_empty((rows // 4, 3584))
+                    b = x.new_empty((rows // 4, 7168))
+                    reg = comm._pool["input"]
+                    stream = torch.cuda.current_stream(x.device).cuda_stream
+                    if (stage is not None and stage[4] == expert.data_ptr()
+                            and stage[2].data_ptr == reg.data_ptr and stage[3] == stream):
+                        comm._kimi31_pair32_staged.pair32_staged(
+                            comm._ptr, a.data_ptr(), b.data_ptr(), rows, reg.data_ptr,
+                            reg.max_size, stream, comm.rank, 64 if rows == 24 else 80, 8,
+                        )
+                        status("pair32_staged", f"hit rows={rows} capture={torch.cuda.is_current_stream_capturing()}")
+                    else:
+                        comm._kimi31_pair32.pair32(
+                            comm._ptr, expert.data_ptr(), shared.data_ptr(), a.data_ptr(), b.data_ptr(),
+                            rows, reg.data_ptr, reg.max_size, torch.cuda.current_stream(x.device).cuda_stream,
+                            comm.rank, 64 if rows == 24 else 80, 8,
+                        )
+                    latent = self._latent_norm(a)
+                    pending = _pending.get()
+                    if rows in (24, 48) and pending is not None and pending[0] is self.routed_expert_up_proj and pending[1] is latent:
+                        from hcu_sglang.kimi31_mono_tail import try_project
+                        result = try_project(pending[0], pending[2][0], pending[2][1], b)
+                        if result is not None:
+                            _pending.set(None)
+                            status("mono_tail", f"hit rows={rows} capture={torch.cuda.is_current_stream_capturing()}")
+                            return result
+                    out, _ = self.routed_expert_up_proj(latent)
+                    if _pending.get() is not None:
+                        raise RuntimeError("Kimi31 latent quantization was not consumed")
+                    status("pair32", f"hit rows={rows} capture={torch.cuda.is_current_stream_capturing()}")
+                    return out + b
+                finally:
+                    _pending.reset(token)
     token = _pending.set(None)
     try:
         result = original(self, *args, **kwargs)

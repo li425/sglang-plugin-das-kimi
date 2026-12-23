@@ -1975,7 +1975,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
 
         if (ep_size == 4 and ids_are_local and get_parallel().tp_size == 32
                 and get_parallel().attn_dp_size == 4 and get_parallel().moe_tp_size == 8
-                and get_moe_a2a_backend().is_none() and topk_ids.shape == (32, 16)
+                and get_moe_a2a_backend().is_none() and topk_ids.ndim == 2 and topk_ids.shape[1] == 16
                 and os.environ.get("HCU_KIMI31_LIGHTOP_MOE_ALIGN") == "1"
                 and os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR")):
             from sglang.srt.runtime_context import get_exec

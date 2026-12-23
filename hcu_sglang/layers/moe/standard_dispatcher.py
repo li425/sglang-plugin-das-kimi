@@ -128,7 +128,7 @@ def _dispatch(
                         and parallel.attn_dp_size == 4
                         and parallel.attn_tp_size == 8
                         and parallel.moe_tp_size == 8
-                        and hidden_states.shape in ((32, 3584), (64, 3584))
+                        and hidden_states.ndim == 2 and hidden_states.shape[1] == 3584
                         and hidden_states.dtype == torch.bfloat16
                         and topk_output.topk_ids.shape == (hidden_states.shape[0], 16)
                     ):

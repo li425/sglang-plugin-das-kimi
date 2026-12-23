@@ -14,6 +14,7 @@
 - [2026-11-01：分支迁移与八卡验证](#35-2026-11-01-rmsnormgemma-hcu-分支继续迁移)
 - [2026-11-02：DAS 分支逻辑对齐](#das-分支逻辑对齐2026-11-02)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
+- [2026-12-14 Kimi K3.1 六行验证融合与列分片](#2026-12-14-kimi-k31-六行验证融合与列分片)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
 
@@ -3282,6 +3283,56 @@ LightOp 的完整 wheel 已构建。两份 Cookbook 脚本均通过 CPU 导入�
 
 验证覆盖固定基线的目标解析、Hook 安装、缓存别名更新和构造函数绑定。32 卡 Graph、生成与 TPOT 保留为实机复测项。
 
+## Kimi K3.1 DSpark 六行验证
+
+投 5 时每个请求含 6 行目标验证数据。使用现有 flat DP gather 的 TP8 元素切分，并在 DP4 对齐后处理 M24 与 M48。单请求及双请求分桶需要把最小捕获批次设为 1。主机入口在 `hcu_sglang/kimi31_ep4_host.py`，保持 SGLang 源码不变。
+
+- `kimi31_kda_snapshot.py` 和 `jit_overlay/csrc/kimi31_ep4/kda_verify_gfx938.cu` 为 H12、BF16 的六步逐步快照增加独立入口，继续支持八步。缺少扩展符号时回退。
+- `kimi31_ep4_remap.py`、`kimi31_ep4_align.py` 和同目录下的 HIP 源码覆盖 M24、M48，限定 gfx938、EP4、本地 224 专家、Top16 与受支持的 AITER 实现。使用 `tools/build_kimi31_ep4_native.sh` 重建三个库。
+- `kimi31_topk.py` 为 6、12、24 行和每页 6 行的长上下文新增 LightOp 并行候选入口。配套 LightOp 需更新 paged Top2048 的资格判定。关闭并行候选时沿用原路径。
+
+在 gfx938 64 CU 上验证了 KDA 多轮回放与状态提交、MoE 真实单层权重输出及索引集合。单算子结果不能替代多机性能测试。未覆盖真实预填充的任务精度与其他设备。
+
+## Kimi K3.1 T6 小批次解码实测
+
+在保留六步验证的基础上，使用单个 DP 组 6 或 12 行、聚合后 24 或 48 行的路径。入口由既有 Day0 注册链加载。路由使用分段矩阵乘法与 FP32 汇总，共享专家下投影读取 SiTU 的量化结果。门控按连续 4 行执行 RMSNorm 与 Sigmoid，保留原地写回约定。关闭 LightOp 解码或输入形状、布局不符时走原入口。
+
+在 MoE 输入侧，TP8 每组第一个 rank 提供复制数据，各组的八张卡各读一段，再按 TP32 的 rank 顺序汇集。部分和继续走已有 RS 和 AG。专家 ID 映射、分桶与 INT8 量化对 M24 合并执行。M48 复用独立重映射。在输出侧，合并两份 BF16 部分和的通信，保留每个分片原有的 FP32 累加顺序，只返回本地 DP 要用的行。配套通信扩展由 adapter 的 csrc/kimi_ag32/build_pair32.sh 构建，插件 HIP 算子由 hcu_sglang/jit_overlay/csrc/kimi31_ep4/build_ep4.sh 构建。两者指定相同的输出目录，所有 rank 必须加载完全一致的库和插件。
+
+32 卡 gfx938、DTK 26.10、TP32 EP4 ETP8、Attention DP4 TP8、DSpark 投 5 模拟接受 3.2、131072 输入和 1024 输出下，复用权重的四并发三轮 mean TPOT 分别为 17.496、17.571 和 17.993 ms。另有两轮未通过单请求接受长度校验。只做了短长请求冒烟测试与算子数值对照，未验证真实业务问答准确率、跨架构或跨 AITER 版本兼容性。
+
+### 草稿图建立后的目标图重捕获
+
+设置 HCU_KIMI31_T6_RECAPTURE=1 时，kimi31_dspark.py 在 Scheduler.init_all_cuda_graphs 返回后，针对固定 32 卡拓扑和 DSpark 六步目标验证重捕获 FullCudaGraphBackend。保留旧图直到新图形状校验完成，异常时还原原表并抛出错误。32 个 rank 均保留 1、2、4、8 桶。独立启动下原始三次四并发平均为 19.08 ms，增加该步骤后三次为 18.21、17.53、17.29 ms。没有排除负载和缓存等跨启动影响。
+
+通信库由 adapter 的 csrc/kimi_ag32/build_pair32.sh 构建。每个 rank 需要加载相同版本的 kimi_spread32、kimi_pair32、kimi_pair32_staged。与插件六个原生库放在 HCU_KIMI31_EP4_NATIVE_DIR 下。Hot swap 不替代启动时的插件 hook 验证。已通过独立服务记录复查各入口。
+
+## 2026-12-14 Kimi K3.1 六行验证融合与列分片
+
+### 范围与实施
+
+使用 gfx938 64 CU、DTK 26.10、32 卡 TP32、Attention DP4 × TP8、MoE EP4 × ETP8、DSpark 投 5、目标验证宽度 6。保留 SGLang 提交 6321f714ddd9 的工作树。开发阶段由 RSIPod 重用已加载的权重。独立验收通过 hcu_sglang 加载，不依赖 RSIPod。多阶段分块思路参考 sgl-amd-mono 的 Kimi K3.1 gfx950 实现，提交 8bd58d75eed9。算子按实际 gfx938 和量化布局实现。
+
+- `hcu_sglang/kimi31_day0.py`、`kimi31_fusions.py` 和 `kimi31_decode_lightop.py` 组织注册、输入形状检查与回退。保留逐层共享输出、专家编号和权重的可见性。
+- `kimi31_kda_mono.py` 将输入打包与门控计算分组，按通道验证 QKV 权重可否从 Q8 逐位复原。实际 BF16 归约使用配对顺序。不能精确复原时走 BF16。T6 快照由 `jit_overlay/csrc/kimi31_ep4/kda_verify_gfx938.cu` 对 H12、B1 和 B2 专门化。注意力残差由 `kimi31_residual_pair.py` 和 `kimi31_residual_split.py` 分别处理 5、6 组及 3、4、7、8 组。
+- `kimi31_index_qk.py` 组合 Q 的 FP8 编码、门控及 K 归一化和缓存写入。`kimi31_mqa.py` 和 `kimi31_dsa_pair.py` 按同一线性验证链的相邻查询复用索引页，保留全长 FP32 分数及原 Top2048。页表宽度可小于补齐后的 logits 宽度。
+- `kimi31_flat_dp.py` 使用 adapter 的 push32 传输复制输入。`kimi31_sharded_front.py` 在 M24 用 LightOp 分担 28 列路由和 112 列低维特征，随后在 adapter 的同一个网格中执行收集、Top16 和共享下投影。M48 使用 `kimi31_mono_front.py`。专家下投影和输出升维分别由 `kimi31_ep4_align.py` 和 `kimi31_mono_tail.py` 调用 LightOp。通信前后的布局、流和注册缓冲区必须一致。
+- `kimi31_dspark.py` 注册 `kimi31_draft_kv.py`，只合并符合 W8A8 布局的五层草稿 K/V。保留 BF16 辅助投影、K 归一化、RoPE 和逐层有效前缀提交。首个实际输入对照五层分开投影的结果。
+
+### 构建和验收
+
+把模型目录传入 `HCU_KIMI31_MODELSLIM_CHECKPOINT`，执行 `bash hcu_sglang/jit_overlay/csrc/kimi31_ep4/build_ep4.sh "$OUTPUT_DIR"`。该目录包含模型对应的 `kda_scales.npy`。adapter 的 `build_pair32.sh`、`build_front_mlp.sh` 与 LightOp 的 `build_kimi31_mono.sh`、`build_kimi31_shard.sh`、`build_kimi31_project.sh` 使用同一输出目录，所有 rank 设置相同的 `HCU_KIMI31_EP4_NATIVE_DIR`。LightOp 的四个 Python 模块与扩展同步发布。先加载插件并暖身，再建立草稿图并重捕获目标图。缺少必要的通信组件或各卡版本不一致时应停止这次部署。
+
+输入 131072、输出 1024、FakePrefill、模拟 AL 3.2，原版 4 并发三轮平均 TPOT 17.4888 ms，热切末版三轮 13.5594 ms。独立启动最先五轮 13.6053 ms、282.06 token/s，包含第一轮 14.5957 ms。五轮均完成 1、2、4、8 并发，固定长短请求的 token 和 logprob 与同轮起点一致。另用真实预填充、自然接受完成 128 道固定 GSM8K，两版各答对 126 道。首版 KDA 曾出现偏差，已改为配对归约。联合分页 Top2048 和替代通信调度未显示整机收益，已撤回。
+
+以上覆盖指定拓扑和数据。尚未验证完整长上下文业务精度、其他设备和其他通信库。全量 CPU 测试保留历史失败，局部通过不等于全仓门禁通过。
+
+### 三仓组合复查与分片验证
+
+对 69 个 KDA 层的 8 个 TP 分片逐个加载实际权重，在 6、12 行和三档激活幅度下复核 QKV、门控、遗忘项、输出投影。552 组均与参考一致。完整快照链的单独测试覆盖 TP0 的 69 层和常规输入、末行补齐。服务中保持 T6 接口与 Python 分派，第二个构建仅变更 adapter 的 M24 与 M48 成对归约调度。真实预填充固定 128 道 GSM8K 仍答对 126 道，第 12 题恢复，第 73、119 题截断。测试不覆盖全量数据集。
+
+`tests/kimi31_deepep_cpu_probe.py` 的两个 HIPC 测试替身按镜像实际签名接收第六个配置参数，并检查非调优形状收到空配置。普通接口仍接收五个参数。DTK 内的 Kimi 专项 56 项全部通过。未更改 DeepEP 运行时与 EP4 通信方式。
+
 ## 2026-12-21 Kimi K3.1 Prefill SiTU 跳过补齐行
 
 在所有节点启动前设置 `HCU_KIMI31_PREFILL_MASK_SITU=1`。默认关闭，设为 `0` 并重启可恢复连续量化。首个命中批次在各进程记录 `Kimi31 prefill masked SiTU hit`。
@@ -3289,3 +3340,17 @@ LightOp 的完整 wheel 已构建。两份 Cookbook 脚本均通过 CPU 导入�
 插件仅在 DeepEP normal 的 W4A8 HIPC 连续路径启用此优化。要求 LightOp EP scatter 将有效行按专家紧密排列并以负索引标记尾部补齐，112 个本地专家、6144 列 BF16 gate/up、3584 列输出、DeepGEMM MODE 1006。保持每个专家 256 行对齐，按 128 行统计有效数并传给已有的 `lightop.fuse_situ_mul_quant_ep`。条件不满足或可选接口缺失时继续用 `fuse_situ_mul_quant_contiguous`。不改变 SiLU、低延迟分发、通信、TopK 或注意力掩码。
 
 执行 `python tests/kimi31_deepep_cpu_probe.py PrefillSiTUTests DeepEPMaskedTests` 检查分块计数、输出视图、参数传递和回退。CPU 测试使用模拟算子。开发版已在 16 卡 TP8/CP8/EP8/PP2 验证路径命中，当前分支移植版仍需在目标设备复核有效行数值和端到端吞吐。
+## 2026-12-23 Kimi K3.1 DP4×TP4 EP16（MORI-EP）与 Attention 叠层集成
+
+以 SGLang 6321f714ddd9 为只读宿主基线，将 `d5/` 注意力叠层与 `opt20/n4647/mori/`（v16 + vp32，不含 humming-das）整合进 `hcu_sglang`，所有宿主挂载均通过 `HookRegistry.register(..., HookType.AROUND/AFTER)` 在插件侧安装，不修改上游 `sglang/`。
+
+- 注意力叠层合入现有模块：`kimi31_kda_snapshot.py` 扩展支持 H24/H12、`batch=1..8`、`triton`/`nv_cutedsl` 与 `snap24` 专用快路径，并在 H24 T6 上按 `rows >= 12` 选路；`kimi31_dsa_pair.py` 与 `kimi31_mqa.py` 扩展至 `12..48` 行并处理 6 行分块展平；`kimi31_index_qk.py` 在非 EP4 host 模式下按 `rows in (12, 24, 48)` 启用融合 Q 量化与 K 缓存写入。
+- MORI-EP 与 TP4/路由/核函数统一收口至 `hcu_sglang/kimi31_mori/`（由 `K31_MORI_PLUGIN=1` 显式门控，并与 `HCU_KIMI31_DEEPEP=1`/`HCU_KIMI31_ETP=1` 互斥）：
+  - `runtime.py`、`experts.py`、`padding.py`、`activation_rows.py`：封装 16 卡 DP4×TP4 EP16 MORI StandardMoE 分发/合并、图内 `consume_direct`、`MODE=1162` 3 行 GEMM 配置与 56 专家 SiTU 量化核。
+  - `tp4.py` 与 `link_tp4.py`：通过 `HookRegistry` 包装 `GroupCoordinator.{reduce_scatter_tensor,all_gather_into_tensor}`、`_attn_tp_reduce_scatter_update_read` 与 `KimiK3MoE._gather_shared_expert_inputs`，实现图内 TP4 IPC 集合通信与跨共享/路由分支复用。
+  - `vector_route.py`、`route4_gate.py`、`route4_prepare.py`、`route4_sched.py`、`router8_mapped.py`：封装 BF16 打包路由、静态映射融合 Top16、共享专家旁路重叠及 `topk._post_process_topk_ids` 旁路。
+  - `kda24_kernels.py`、`kda24_planning.py`、`snap24.py`、`select12.py`、`flash24.py`：分别接入 `kimi31_decode_lightop.py`（H24 输入投影与 3 行路由复用）、`kimi31_kda_snapshot.py`（H24 T6 快照）、`kimi31_topk.py`（12 行 Top2048 紧缩）及 `DeepseekSparseAttnBackend._call_flash_mla_with_kvcache`（H24→H32 切片调度）。
+  - `plugin.py`、`kimi31_day0.py`、`__init__.py`、`pyproject.toml`：注册插件入口 `k31_mori = "hcu_sglang.kimi31_mori:register"`，默认设置包内相对路径 `hip3.config` 到 `HIPBLASLT_TUNING_OVERRIDE_FILE`，在 `ModelRunner.load_model` 之后按模型与拓扑准备缓存。
+- 原生源码与配置统一打包在 `hcu_sglang/jit_overlay/csrc/kimi31_mori/`（含 7 个 `.hip`、`adaptive_topk.h`、`hip3.config`、`kda24_scales.py` 与 `build_mori.sh`），支持 `HCU_KIMI31_MORI_NATIVE_DIR`/`HCU_KIMI31_EP4_NATIVE_DIR` 预编目录或包内源码按需 JIT，无硬编码绝对路径与 `opt20.src.witness` 依赖。
+
+容器 `yangyn_hflash_nmz26_sglang100`（Python 3.12、DTK hipcc gfx938）下已验证：7 个 MORI HIP 核编译及符号导出、`ci/l0_gate.py`、`py_compile`、`git diff --check`、11 个 `sglang.*` Hook 目标静态解析、`test_kimi31*.py` 单测以及 wheel 打包与解包导入检查。双机 16 卡在线 GPU Graph 捕获、端到端数值与 TPOT 压测留作后续实机验收项。

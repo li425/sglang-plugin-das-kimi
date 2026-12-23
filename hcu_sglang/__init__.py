@@ -214,4 +214,7 @@ def register() -> None:
     qwen3_moe.register()
     from hcu_sglang import speculative_dspark
     speculative_dspark.register_hooks()
+    if os.environ.get("K31_MORI_PLUGIN") == "1":
+        from hcu_sglang import kimi31_mori
+        kimi31_mori.register_hooks()
     logger.info("[hcu_sglang] optimization hooks registered")

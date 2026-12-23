@@ -168,8 +168,18 @@ SGL_DEVICE void conv_octet(const uint4 (&hist)[4], const float4 (&w)[8], float (
 
 // Block = 4 waves sharing one head's state-independent work (phase 1) for 4 * BV value columns;
 // each wave then runs the serial recurrence on its own [K, BV] state tile (phase 2).
-template <int kBV, int kT, bool kLowerBound, bool kSnap>
-__global__ __launch_bounds__(kBlock) void kda_verify_gfx938_kernel(const KdaVerifyParams p) {
+template <int kBV, int kT, bool kLowerBound, bool kSnap, bool Fixed = false>
+__global__ __launch_bounds__(kBlock) void kda_verify_gfx938_kernel(KdaVerifyParams p) {
+  if constexpr (Fixed) {
+    p.num_heads = 12;
+    p.stride_x_tok = 6144;
+    p.stride_a_tok = 1536;
+    p.stride_b_tok = 144;
+    p.stride_iw_step = 13824;
+    p.stride_iw_win = 4608;
+    p.stride_snap_step = 196608;
+    p.stride_cs_win = 4608;
+  }
   constexpr int K = kKdaK;
   constexpr int V = kKdaV;
   constexpr int LPC = kWave / kBV;
@@ -207,7 +217,7 @@ __global__ __launch_bounds__(kBlock) void kda_verify_gfx938_kernel(const KdaVeri
     }
     return;
   }
-  const int ring_slot = p.ring_indices ? p.ring_indices[i_n] : slot;
+  const int ring_slot = Fixed ? -1 : (p.ring_indices ? p.ring_indices[i_n] : slot);
   const int64_t bos = static_cast<int64_t>(i_n) * kT;
   const bool owner = i_v == 0;
   const int widx = p.window_indices[i_n];
@@ -391,7 +401,18 @@ __global__ __launch_bounds__(kBlock) void kda_verify_gfx938_kernel(const KdaVeri
           float values[8];
 #pragma unroll
           for (int lane_index = 0; lane_index < 8; ++lane_index) values[lane_index] = h[i + lane_index];
-          device::store_as<uint4>(sp + i, pack_bf16x8(values));
+          if constexpr (Fixed) {
+            uint4 packed;
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+              const auto data = __builtin_hcu_cvt_pk_bf16_f32(
+                  0, values[2 * pair], 0, values[2 * pair + 1], false);
+              (&packed.x)[pair] = __builtin_bit_cast(uint32_t, data);
+            }
+            device::store_as<uint4>(sp + i, packed);
+          } else {
+            device::store_as<uint4>(sp + i, pack_bf16x8(values));
+          }
         }
       }
     }
@@ -402,10 +423,10 @@ __global__ __launch_bounds__(kBlock) void kda_verify_gfx938_kernel(const KdaVeri
 }  // namespace sglang
 namespace {
 using namespace sglang::kda_verify_detail;
-template <int BV, bool Snap>
+template <int BV, bool Snap, int Steps = 8>
 int launch(KdaVerifyParams device_params, int batch, hipStream_t stream) {
     const dim3 grid(kKdaV / (kWaves * BV), batch * device_params.num_heads);
-    hipLaunchKernelGGL((kda_verify_gfx938_kernel<BV, 8, true, Snap>),
+    hipLaunchKernelGGL((kda_verify_gfx938_kernel<BV, Steps, true, Snap>),
                        grid, dim3(kBlock), 0, stream, device_params);
     return static_cast<int>(hipGetLastError());
 }
@@ -417,6 +438,25 @@ extern "C" int kda_verify_launch(const KdaVerifyParams* p, int batch, int bv,
         case 4: return snapshots ? launch<4, true>(*p, batch, stream) : launch<4, false>(*p, batch, stream);
         case 8: return snapshots ? launch<8, true>(*p, batch, stream) : launch<8, false>(*p, batch, stream);
         case 16: return snapshots ? launch<16, true>(*p, batch, stream) : launch<16, false>(*p, batch, stream);
+        default: return static_cast<int>(hipErrorInvalidValue);
+    }
+}
+extern "C" int kda_verify_launch_t6(const KdaVerifyParams* p, int batch, int bv,
+                                    bool snapshots, hipStream_t stream) {
+    if (!snapshots) return static_cast<int>(hipErrorInvalidValue);
+    if (bv == 4 && p->num_heads == 12 && p->ring_len == 0 &&
+        (batch == 1 || batch == 2) && p->stride_x_tok == 6144 &&
+        p->stride_a_tok == 1536 && p->stride_b_tok == 144 &&
+        p->stride_iw_step == 13824 && p->stride_iw_win == 4608 &&
+        p->stride_snap_step == 196608 && p->stride_cs_win == 4608) {
+        kda_verify_gfx938_kernel<4, 6, true, true, true>
+            <<<dim3(8, 12 * batch), 256, 0, stream>>>(*p);
+        return static_cast<int>(hipGetLastError());
+    }
+    switch (bv) {
+        case 4: return launch<4, true, 6>(*p, batch, stream);
+        case 8: return launch<8, true, 6>(*p, batch, stream);
+        case 16: return launch<16, true, 6>(*p, batch, stream);
         default: return static_cast<int>(hipErrorInvalidValue);
     }
 }

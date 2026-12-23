@@ -112,7 +112,11 @@ def register_hooks():
     if kimi31_ep4_host.enabled():
         kimi31_ep4_host.register_hooks()
     else:
-        if os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR"):
+        if (
+            os.environ.get("HCU_KIMI31_EP4_NATIVE_DIR")
+            or os.environ.get("HCU_KIMI31_MORI_NATIVE_DIR")
+            or os.environ.get("K31_MORI_PLUGIN") == "1"
+        ):
             from hcu_sglang import kimi31_kda_snapshot
 
             kimi31_kda_snapshot.register_hooks()
@@ -135,6 +139,13 @@ def register_hooks():
 
     from hcu_sglang import kimi31_mqa
     kimi31_mqa.register_hooks()
+    if (
+        kimi31_ep4_host.enabled()
+        or os.environ.get("K31_MORI_PLUGIN") == "1"
+        or os.environ.get("HCU_KIMI31_INDEX_QK") == "1"
+    ):
+        from hcu_sglang import kimi31_index_qk
+        kimi31_index_qk.register_hooks()
     from hcu_sglang import kimi31_sparse_prefill
     kimi31_sparse_prefill.register_hooks()
 
@@ -164,3 +175,7 @@ def register_hooks():
 
     from hcu_sglang import kimi31_decode_lightop
     kimi31_decode_lightop.register_hooks()
+
+    if os.environ.get("K31_MORI_PLUGIN") == "1":
+        from hcu_sglang import kimi31_mori
+        kimi31_mori.register_hooks()

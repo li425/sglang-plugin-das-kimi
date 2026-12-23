@@ -52,6 +52,8 @@ def pack_model(_result, runner):
                         or tuple(weight.shape) != shape or weight.dtype != torch.bfloat16
                         or not weight.is_cuda or not weight.is_contiguous()):
                     continue
+                if not hasattr(gemm, f"{name}_pack_weight"):
+                    continue
                 packed = getattr(gemm, f"{name}_pack_weight")(weight)
                 setattr(layer, _packed, (packed, rows, name))
                 count[attr] += 1
@@ -71,6 +73,17 @@ def around_linear(original, self, layer, x, bias=None):
 def around_residual(original, prefix_sum, bank, cw, ow, out, nvb, score_eps, out_eps,
                     *, addend=None, prefix_out=None, write_prefix=False):
     m = prefix_sum.size(0)
+    if (_active.get() and m in (6, 12) and nvb in (3, 4, 7, 8) and ow is not None
+            and prefix_sum.is_contiguous() and bank.is_contiguous() and out.is_contiguous()
+            and (addend is None or (addend.is_contiguous() and prefix_out is not None
+                                    and prefix_out.is_contiguous()))):
+        ops = _ops()[0]
+        args = (prefix_sum, bank, cw, ow, out, nvb, score_eps, out_eps)
+        opts = dict(addend=addend, prefix_out=prefix_out, write_prefix=write_prefix)
+        if hasattr(ops, "supports_kimi_attn_residual") and ops.supports_kimi_attn_residual(*args, **opts):
+            from hcu_sglang.kimi31_residual_split import residual
+            _hit("residual_split_exact", (m, nvb, addend is not None, write_prefix))
+            return residual(*args, **opts)
     if _active.get() and 0 < m <= 64:
         if ow is None:
             selected = addend is None and not write_prefix and 4 <= nvb <= 8
@@ -82,7 +95,15 @@ def around_residual(original, prefix_sum, bank, cw, ow, out, nvb, score_eps, out
             ops = _ops()[0]
             args = (prefix_sum, bank, cw, ow, out, nvb, score_eps, out_eps)
             opts = dict(addend=addend, prefix_out=prefix_out, write_prefix=write_prefix)
-            if ops.supports_kimi_attn_residual(*args, **opts):
+            if hasattr(ops, "supports_kimi_attn_residual") and ops.supports_kimi_attn_residual(*args, **opts):
+                if (m in (6, 12) and nvb in (5, 6) and ow is not None
+                        and all(v.stride(0) < (1 << 24) for v in (prefix_sum, bank, out))
+                        and (addend is None or (addend.stride(0) < (1 << 24)
+                             and prefix_out.stride(0) < (1 << 24)))):
+                    from hcu_sglang.kimi31_residual_pair import residual, available
+                    if available():
+                        _hit("residual_pair_exact", (m, nvb, addend is not None, write_prefix))
+                        return residual(*args, **opts)
                 _hit("attention_residual", m)
                 return ops.kimi_attn_residual_out(*args, **opts)
     return original(prefix_sum, bank, cw, ow, out, nvb, score_eps, out_eps,
@@ -101,6 +122,16 @@ def around_router(original, hidden_states, gating_output, correction_bias,
             and gating_output.is_cuda and gating_output.is_contiguous()
             and correction_bias.shape == (896,) and correction_bias.device == gating_output.device
             and correction_bias.dtype == torch.float32 and correction_bias.is_contiguous()):
+        if m in (3, 24, 48):
+            from hcu_sglang.kimi31_mono_front import select
+            cached = select(gating_output, correction_bias, routed_scaling_factor,
+                            apply_routed_scaling_factor_on_output)
+            if cached is not None:
+                if m == 3:
+                    from hcu_sglang.kimi31_mori._native import trace_used
+                    trace_used("route_top3")
+                _hit("moe_router_bundle", m)
+                return cached
         _hit("moe_router", m)
         weights, ids = _ops()[2].moe_fused_gate(
             gating_output, correction_bias, 1, 1, 16, 0,
@@ -112,6 +143,53 @@ def around_router(original, hidden_states, gating_output, correction_bias,
                     routed_scaling_factor, apply_routed_scaling_factor_on_output)
 
 
+def around_kda_norm(original, self, x, g, residual=None, prenorm=False, residual_in_fp32=False):
+    if (self.activation == "sigmoid" and self.hidden_size == 128 and self.bias is None
+            and self.weight is not None and self.weight.shape == (128,)
+            and self.weight.is_contiguous() and self.weight.dtype in (torch.float32, torch.bfloat16)
+            and x.is_cuda and x.device == g.device == self.weight.device
+            and torch.version.hip is not None and x.is_contiguous()
+            and x.dtype == g.dtype == torch.bfloat16
+            and x.ndim == 4 and x.shape[0] == 1 and x.shape[2:] == (12, 128)
+            and ((6 <= x.shape[1] <= 192 and x.shape[1] % 6 == 0)
+                 or (8 <= x.shape[1] <= 256 and x.shape[1] % 8 == 0))
+            and g.shape == x.shape[1:] and g.stride() == (6144, 128, 1)
+            and residual is None and not prenorm and not residual_in_fp32
+            and not torch.are_deterministic_algorithms_enabled()
+            and torch.cuda.get_device_properties(x.device).gcnArchName.startswith("gfx938")):
+        if _active.get():
+            from hcu_sglang.kimi31_norm_sigmoid_inplace import gate
+            _hit("kda_norm_sigmoid", x.shape[1])
+            return gate(x, g, self.weight, self.eps)
+    return original(self, x, g, residual, prenorm, residual_in_fp32)
+
+
+def around_kda_input(original, self, hidden_states, defer_f_b=False):
+    if (
+        _active.get() and not defer_f_b and hidden_states.shape == (12, 7168)
+        and os.environ.get("K31_MORI_PLUGIN") == "1"
+    ):
+        from hcu_sglang.kimi31_mori.kda24_planning import trial
+        value = trial(self, hidden_states, 7)
+        if value is not None:
+            return value
+    if _active.get() and not defer_f_b and hidden_states.shape in ((6, 7168), (12, 7168)):
+        from hcu_sglang.kimi31_kda_mono import try_merged
+        result = try_merged(self, hidden_states, defer_f_b)
+        if result is not None:
+            return result
+    return original(self, hidden_states, defer_f_b)
+
+
+def around_kda_tail(original, self, hidden_states, positions, forward_batch, zero_allocator):
+    if _active.get() and hidden_states.shape in ((6, 7168), (12, 7168)):
+        from hcu_sglang.kimi31_kda_mono import try_chain
+        output = try_chain(self, hidden_states, forward_batch)
+        if output is not None:
+            return output
+    return original(self, hidden_states, positions, forward_batch, zero_allocator)
+
+
 def register_hooks():
     if os.environ.get("HCU_KIMI31_DECODE_BACKEND", "default") != "lightop":
         return
@@ -119,6 +197,9 @@ def register_hooks():
 
     _ops()
     around_hooks = (
+        ("sglang.srt.models.kimi_k3.KimiK3DeltaAttention.forward_qkvbfg_fused", around_kda_input),
+        ("sglang.srt.models.kimi_k3.KimiK3DeltaAttention.forward", around_kda_tail),
+        ("sglang.kernels.ops.attention.fla.fused_norm_gate.FusedRMSNormGated.forward", around_kda_norm),
         ("sglang.srt.models.kimi_k3.KimiK3LinearModel.forward", around_model),
         ("sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply", around_linear),
         ("hcu_sglang.kernels.kimi31.attn_res_hip.attn_res_hip", around_residual),
