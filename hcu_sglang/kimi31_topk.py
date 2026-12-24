@@ -50,13 +50,54 @@ def around_transform(original, self, logits, lengths, topk,
             and topk == 2048
             and row_starts is None and batch_idx_list is None
             and cu_seqlens_q_topk is not None
-            and logits.shape[0] in (8, 16, 24, 32)
+            and (
+                logits.shape[0] in (6, 8, 12, 16, 24, 32)
+                or (
+                    logits.shape[1] == 131072
+                    and logits.shape[0] in (
+                        30, 36, 40, 42, 48, 66, 72, 78, 80, 84,
+                        88, 90, 96, 102, 104, 108, 112, 114, 120, 132,
+                        136, 138, 144, 150, 152, 156, 160, 162, 168, 174,
+                        176, 180, 184, 186, 192, 200, 208, 216, 224, 232,
+                        240, 248, 256,
+                    )
+                    and (
+                        pages.size(0) * 6 == logits.shape[0]
+                        or pages.size(0) * 8 == logits.shape[0]
+                        or (logits.shape[0] == 48 and pages.size(0) == 48)
+                    )
+                )
+            )
             and 126976 <= logits.shape[1] <= 262272
-            and pages.size(0) in (logits.shape[0], logits.shape[0] // 8)
+            and (pages.size(0) == logits.shape[0]
+                 or pages.size(0) * 8 == logits.shape[0]
+                 or pages.size(0) * 6 == logits.shape[0])
             and cu_seqlens_q_topk.numel() == pages.size(0) + 1
         ):
             if _supports_parallel_candidates(fast_topk_transform_fused):
                 kwargs["parallel_candidates"] = True
+        if (getattr(logits, "ndim", None) == 2 and logits.shape[0] in (48, 64)
+                and cu_seqlens_q_topk is not None):
+            shape = (logits.shape[0], logits.shape[1], pages.size(0),
+                     cu_seqlens_q_topk.numel(), bool(kwargs))
+            if shape not in _logged:
+                _logged.add(shape)
+                logging.getLogger(__name__).info(
+                    "Kimi31 paged TopK rows=%d width=%d pages=%d cu=%d parallel=%s",
+                    *shape,
+                )
+        if (
+            os.environ.get("K31_MORI_PLUGIN") == "1"
+            and os.environ.get("HCU_KIMI31_SELECT12", "1") != "0"
+            and logits.shape[0] == 12 and topk == 2048
+            and row_starts is None and batch_idx_list is None
+        ):
+            from hcu_sglang.kimi31_dsa_pair import scope as kscope
+            from hcu_sglang.kimi31_mori import select12
+            from hcu_sglang.kimi31_mori._native import trace_used
+            if kscope.get() and select12.op() is not None and select12.valid(logits, lengths, pages, cu_seqlens_q_topk):
+                trace_used("sel12")
+                return select12.run(logits, lengths, pages, cu_seqlens_q_topk, 4)
         return fast_topk_transform_fused(
             score=logits, lengths=lengths, page_table_size_1=pages,
             cu_seqlens_q=cu_seqlens_q_topk, topk=topk, row_starts=row_starts,

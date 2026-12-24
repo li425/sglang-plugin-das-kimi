@@ -74,7 +74,7 @@ def try_store(self, key_raw, out_cache_loc, forward_batch, layer_id, pool):
         and key_raw.is_cuda
         and key_raw.dtype == torch.bfloat16
         and key_raw.dim() == 2
-        and key_raw.shape[0] in (8, 16, 32, 64)
+        and key_raw.shape[0] in (6, 8, 12, 16, 24, 32, 48, 64)
         and key_raw.shape[1] == 128
         and key_raw.stride(1) == 1
         and out_cache_loc is not None

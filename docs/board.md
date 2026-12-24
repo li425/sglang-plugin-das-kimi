@@ -57,3 +57,11 @@ V1 已建立方法、Skill、审计/回溯工具和 CPU 测试；V2 重整架构
 ## 2026-12-09 Kimi K3.1 EP4 Decode
 
 源码与 CPU 验证见 [开发记录](hcu-sglang-development.md#2026-12-09-kimi-k31-ep4--etp8-decode)。32 卡组合复测待可用 GPU 环境。
+
+### Kimi K3.1 六行验证
+
+已增加 DSpark 六行快照、M24/M48 路由及长上下文 Top2048 的形状覆盖。使用范围与单卡验证见 [开发记录](hcu-sglang-development.md#kimi-k31-dspark-六行验证)。
+
+- 六行验证的小批次优化增加分段路由、共享下投影、专家量化、DP 分发与 TP32 部分和归约。见 [T6 解码实测](hcu-sglang-development.md#kimi-k31-t6-小批次解码实测)。
+
+- 2026-12-14 的六行目标验证已在 gfx938 的 M24 分片路径和 M48 全宽路径完成部署验证。其他拓扑和精度范围见 [六行验证融合与列分片](hcu-sglang-development.md#2026-12-14-kimi-k31-六行验证融合与列分片)。

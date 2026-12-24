@@ -81,3 +81,26 @@ class Day0TopkTests(unittest.TestCase):
         self.assertTrue(original.call_args.kwargs['packed_extend_topk'])
 
 if __name__=='__main__':unittest.main()
+
+class VerifyGeometryTests(unittest.TestCase):
+    def test_paged_t6_and_t8(self):
+        def kernel(*, parallel_candidates=False, **kwargs):
+            return parallel_candidates
+
+        lightop = SimpleNamespace(fast_topk_transform_fused=kernel, fast_topk_transform_ragged_fused=Mock())
+        backend = SimpleNamespace(is_sgl_kernel=lambda: True)
+        with patch.dict(os.environ, {"SGLANG_DSA_FUSE_TOPK": "1", "HCU_KIMI31_PARALLEL_VERIFY_TOPK": "1"}), patch.dict(sys.modules, {
+            "lightop": lightop, "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
+        }):
+            for rows, pages, width, expected in (
+                (6, 1, 131072, True), (12, 2, 132096, True), (24, 4, 131072, True),
+                (6, 6, 131072, True), (8, 1, 131072, True), (24, 3, 131072, True),
+                (6, 2, 131072, False), (12, 1, 131072, False), (6, 1, 32768, False),
+            ):
+                with self.subTest(rows=rows, pages=pages, width=width):
+                    result = M.around_transform(
+                        Mock(), backend, SimpleNamespace(shape=(rows, width)), None, 2048,
+                        SimpleNamespace(name="PAGED"), SimpleNamespace(page_table_1=SimpleNamespace(size=lambda d: pages)),
+                        cu_seqlens_q_topk=SimpleNamespace(numel=lambda: pages + 1),
+                    )
+                    self.assertEqual(result, expected)

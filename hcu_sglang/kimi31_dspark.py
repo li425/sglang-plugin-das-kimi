@@ -79,9 +79,58 @@ def register_dp_deepep():
         register(architecture, (*backends, "deepep"))
 
 
+def around_t6_startup(original, scheduler):
+    result = original(scheduler)
+    if os.environ.get("HCU_KIMI31_T6_RECAPTURE") != "1":
+        return result
+    import torch
+    from sglang.srt.runtime_context import get_parallel
+    p = get_parallel()
+    worker = scheduler.draft_worker
+    runner = scheduler.tp_worker.model_runner
+    graph = getattr(runner, "decode_cuda_graph_runner", None)
+    if (type(worker).__name__ != "DSparkWorkerV2" or getattr(worker, "gamma", None) not in (5, 7)
+            or (p.tp_size, p.moe_ep_size, p.attn_dp_size) not in ((32, 4, 4), (16, 16, 4))
+            or graph is None or getattr(graph, "captured_req_width", None) != worker.gamma + 1
+            or not getattr(graph, "capture_bs", None)
+            or type(graph.backend).__name__ != "FullCudaGraphBackend"
+            or torch.version.hip is None or not torch.cuda.get_device_properties(runner.gpu_id).gcnArchName.startswith("gfx938")):
+        return result
+    backend = graph.backend
+    tables = (backend._graphs, backend._outputs, backend._capture_inputs)
+    previous = [dict(t) for t in tables]
+    with torch.inference_mode():
+        graph.device_module.synchronize()
+        for t in tables:
+            t.clear()
+        try:
+            graph.capture()
+            graph.device_module.synchronize()
+            if not backend._graphs or backend._graphs.keys() != previous[0].keys():
+                raise RuntimeError("Target verify graph buckets changed during recapture")
+        except Exception:
+            for t, initial in zip(tables, previous):
+                t.clear()
+                t.update(initial)
+            raise
+    logging.getLogger(__name__).info("Kimi31 T%d post-draft target recapture rank=%d bs=%s", worker.gamma + 1, p.tp_rank, graph.capture_bs)
+    return result
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    if os.environ.get("HCU_KIMI31_T6_RECAPTURE") == "1":
+        HookRegistry.register(
+            "sglang.srt.managers.scheduler.Scheduler.init_all_cuda_graphs",
+            around_t6_startup, HookType.AROUND,
+        )
+    if os.environ.get("HCU_KIMI31_EP4_HOST_HOOKS") == "1":
+        from hcu_sglang.kimi31_draft_kv import around_write
+        HookRegistry.register(
+            "sglang.srt.models.dspark.DSparkDraftMixin.write_target_hidden_kv",
+            around_write, HookType.AROUND,
+        )
     register_dp_deepep()
     HookRegistry.register(
         "sglang.srt.speculative.dflash_info_v2.DFlashDraftInputV2.merge_batch",
@@ -189,6 +238,19 @@ def around_lightop_router_mode(original, model, input_ids, positions, forward_ba
 
 
 def _around_lightop_router_impl(original, gate, hidden_states, *args, **kwargs):
+    if _router_lightop_decode.get() and hidden_states.ndim == 2 and hidden_states.shape[1] == 7168:
+        import torch
+        from sglang.srt.runtime_context import get_exec
+        from hcu_sglang.kimi31_dense_kernels import router
+        if (not get_exec().deterministic.enable_deterministic_inference
+                and not torch.are_deterministic_algorithms_enabled()):
+            logits = router(hidden_states, gate.weight)
+            if logits is not None:
+                key = ("split_k", hidden_states.shape[0])
+                if key not in _router_contract_seen:
+                    logging.getLogger(__name__).info("Kimi31 Split-K router hit M=%s", key[1])
+                    _router_contract_seen.add(key)
+                return logits
     if _router_lightop_decode.get() and hidden_states.shape[0] in _cold_router_rows():
         import torch
         from sglang.srt.runtime_context import get_exec

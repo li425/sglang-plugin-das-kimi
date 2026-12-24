@@ -32,7 +32,7 @@ def Indexer__fused_k_prepare_and_store(
             and key_raw.is_cuda
             and key_raw.dtype == torch.bfloat16
             and key_raw.dim() == 2
-            and key_raw.shape[0] in (8, 16, 32, 64)
+            and key_raw.shape[0] in (6, 8, 12, 16, 24, 32, 48, 64)
             and key_raw.shape[1] == 128
             and key_raw.stride(1) == 1
             and out_cache_loc is not None
@@ -384,8 +384,11 @@ def KDAAttnBackend__forward_target_verify(
         # Kimi K3.1 HCU H12/BF16 target verify experimental fusion.
         # The existing acceptance epilogue consumes complete BF16 snapshots.
         if (
-            draft_token_num == 8
-            and batch_size in (1, 2, 4)
+            draft_token_num in (6, 8)
+            and batch_size in (
+                (1, 2, 3, 4, 6) if draft_token_num == 6
+                else (1, 2, 3, 4, 5, 6, 7, 8, 11)
+            )
             and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads == 12
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
             and layer.lower_bound == -5.0
@@ -857,7 +860,7 @@ def StandardDispatcher_dispatch(
                     and parallel.attn_dp_size == 4
                     and parallel.attn_tp_size == 8
                     and parallel.moe_tp_size == 8
-                    and hidden_states.shape in ((32, 3584), (64, 3584))
+                    and hidden_states.ndim == 2 and hidden_states.shape[1] == 3584
                     and hidden_states.dtype == torch.bfloat16
                     and topk_output.topk_ids.shape == (hidden_states.shape[0], 16)
                 ):

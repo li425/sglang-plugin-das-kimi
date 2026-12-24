@@ -12,6 +12,7 @@ license = {file = "LICENSE"}
 
 [project.entry-points."sglang.srt.plugins"]
 hcu = "hcu_sglang:register"
+k31_mori = "hcu_sglang.kimi31_mori:register"
 
 [project.scripts]
 hcu-sglang-serve = "hcu_sglang.__main__:main"
